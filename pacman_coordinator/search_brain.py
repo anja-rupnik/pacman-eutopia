@@ -17,6 +17,10 @@ import numpy as np
 
 from pacman_coordinator.brain import Brain
 from pacman_coordinator.chase import Region, escape_map, solve
+try:  # optional (off by default): a bundle without raid.py still plays
+    from pacman_coordinator.raid import RaidSafety
+except ImportError:  # pragma: no cover
+    RaidSafety = None
 from pacman_jax import common
 from pacman_jax.common import ACTION_NAMES, FLIP_ACTION, NUM_AGENTS, STOP, UNREACHABLE
 
@@ -34,6 +38,12 @@ DEFAULTS: dict = {
     "contain": True,
     "contain_cells": 80,   # region of the containment map (states: cells^2, solved to a fixpoint)
     "contain_carry": 1,    # only invaders carrying at least this much food
+    # raid safety (pacman_coordinator.raid): our pacman never walks into a region whose only way out an enemy can
+    # reach first, and heads home once it carries bank_carry food (0 = off)
+    "trap": False,
+    "trap_margin": 0,
+    "trap_hidden": True,
+    "bank_carry": 0,
 }
 
 
@@ -52,12 +62,28 @@ class SearchBrain(Brain):
         cells = (self.home & ~self.walls).reshape(-1)
         # maze distance from every cell to our side (UNREACHABLE where cut off)
         self.to_home = self.dist[:, cells].min(1).reshape(w, h) if cells.any() else np.full((w, h), UNREACHABLE)
+        self.raid = None
+        if RaidSafety is not None and (self.search["trap"] or self.search["bank_carry"]):
+            self.raid = RaidSafety(self.walls, self.home, self.dist, self.to_home, int(self.search["bank_carry"]),
+                                   int(self.search["trap_margin"]), bool(self.search["trap"]),
+                                   bool(self.search["trap_hidden"]))
 
     def choose(self, game_state: Any, agent: int) -> str:
         move_start = time.perf_counter()
         grid, vec, cell, legal = self.inputs(game_state, agent)
         logits, intent = self.think(grid, vec, cell)
         action = int(np.argmax(np.where(legal, logits, -np.inf)))
+        if self.raid is not None:
+            try:
+                world = self.raid.allowed(game_state, agent, self.pos, self.enemies, self.belief)
+            except Exception:  # noqa: BLE001 - the network's move stands
+                world = None
+            if world is not None:
+                mask = world if self.team == 0 else world[FLIP_ACTION]  # world -> canonical (its own inverse)
+                if (mask & legal).any():
+                    pick = int(np.argmax(np.where(mask & legal, logits, -np.inf)))
+                    self.stats["raid_override" if pick != action else "raid_agree"] += 1
+                    action = pick
         forced = self.chase(game_state, agent, self.to_world(action), move_start)
         if forced is not None:
             action = forced if self.team == 0 else int(FLIP_ACTION[forced])  # world -> canonical (its own inverse)
