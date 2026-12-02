@@ -8,6 +8,7 @@ Team memory (last action, intent) records the move actually played, as the netwo
 """
 from __future__ import annotations
 
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -22,7 +23,7 @@ try:  # optional (off by default): a bundle without raid.py still plays
 except ImportError:  # pragma: no cover
     RaidSafety = None
 from pacman_jax import common
-from pacman_jax.common import ACTION_NAMES, FLIP_ACTION, NUM_AGENTS, STOP, UNREACHABLE
+from pacman_jax.common import ACTION_NAMES, ACTION_VECTORS, FLIP_ACTION, NUM_AGENTS, STOP, UNREACHABLE
 
 DEFAULTS: dict = {
     "max_cells_one": 150,  # region size for a chase with one ghost (states: cells^2)
@@ -85,10 +86,70 @@ class SearchBrain(Brain):
                     self.stats["raid_override" if pick != action else "raid_agree"] += 1
                     action = pick
         forced = self.chase(game_state, agent, self.to_world(action), move_start)
+        if forced is None:
+            try:
+                forced = self.race(game_state, agent, self.to_world(action))
+            except Exception:  # noqa: BLE001 - the network's move stands
+                forced = None
         if forced is not None:
             action = forced if self.team == 0 else int(FLIP_ACTION[forced])  # world -> canonical (its own inverse)
         self.remember(agent, action, intent)
         return ACTION_NAMES[self.to_world(action)]
+
+    # ------------------------------------------------------------------ race mode
+    def race(self, game_state: Any, agent: int, net_move: int) -> Optional[int]:
+        """While both enemies are pacmen on our side nobody can eat our pacmen (only ghosts eat): a food race. With
+        "race" on, both our agents eat the nearest food on the enemy side not nearer to the teammate, and head home
+        once what they carry wins the game, nothing is left to eat, or time runs out. World move, or None (the
+        network decides). Always counts the race windows in the stats."""
+        states = [game_state.get_agent_state(i) for i in range(NUM_AGENTS)]
+        if not all(states[e].is_pacman for e in self.enemies):
+            return None
+        me, mate = states[agent], states[(agent + 2) % NUM_AGENTS]
+        self.stats["race_turns"] += 1
+        self.stats["race_me_pacman"] += me.is_pacman
+        self.stats["race_carry"] += me.num_carrying
+        if not self.search.get("race"):
+            return None
+        h = self.shape[1]
+        here = self.pos[agent]
+        there = self.pos[(agent + 2) % NUM_AGENTS]
+        food = game_state.get_blue_food() if self.team == 0 else game_state.get_red_food()
+        food = food.as_list()
+        target = self.total_food // 2 - 2  # contest: a team wins once it has returned this many
+        banked = sum(states[i].num_returned for i in range(NUM_AGENTS) if i % 2 == self.team)
+        moves_left = game_state.data.timeleft // NUM_AGENTS
+        home_d = int(self.to_home[here[0], here[1]])
+        go_home = me.is_pacman and me.num_carrying > 0 and (
+            banked + me.num_carrying >= target
+            or (banked + me.num_carrying + mate.num_carrying >= target)
+            or len(food) <= 2 or moves_left <= home_d + 8)
+        cell = lambda p: int(p[0]) * h + int(p[1])  # noqa: E731
+        if go_home:
+            cost = lambda q: int(self.to_home[q[0], q[1]])  # noqa: E731
+        else:
+            if not food:
+                return None
+            d_me = self.dist[cell(here), [x * h + y for x, y in food]]
+            d_mate = self.dist[cell(there), [x * h + y for x, y in food]]
+            mine = d_me <= d_mate  # split the food: leave what the teammate is nearer to
+            pool = np.array(food)[mine] if mine.any() else np.array(food)
+            goal = pool[int(np.argmin(self.dist[cell(here), [x * h + y for x, y in pool]]))]
+            cost = lambda q: int(self.dist[cell(q), cell(goal)])  # noqa: E731
+        best, best_cost = None, None
+        for name in game_state.get_legal_actions(agent):
+            a = ACTION_NAMES.index(name)
+            if a == STOP:
+                continue
+            q = here + ACTION_VECTORS[a]
+            c = cost(q)
+            if best_cost is None or c < best_cost or (c == best_cost and a == net_move):
+                best, best_cost = a, c
+        if best is None:
+            return None
+        self.stats["race_home" if go_home else "race_eat"] += 1
+        self.stats["race_agree" if best == net_move else "race_override"] += 1
+        return best
 
     # ------------------------------------------------------------------ the search
     def reach(self, slot: int, known: bool, target: np.ndarray) -> int:
@@ -166,6 +227,23 @@ class SearchBrain(Brain):
                     two = result is not None
             spent = time.perf_counter() - start
             self.stats["max_search_ms"] = max(self.stats["max_search_ms"], int(spent * 1000))
+            if result is None and other_invading:
+                # diagnostics (stats only): a double invasion without a proof, and with $V3_PROBE whether the
+                # two-ghost pincer (disabled here) would have proven a capture; the probe's result is never played
+                heavy = states[inv].num_carrying >= 8
+                self.stats["double_no_proof"] += 1
+                self.stats["double_no_proof_heavy"] += heavy
+                if os.environ.get("V3_PROBE") and mate_free and time.perf_counter() < deadline:
+                    region = Region(self.walls, self.home, self.dist, capsules, self.pos[inv],
+                                    self.search["max_cells_two"])
+                    cells = [region.cell(here), region.cell(self.pos[mate])]
+                    if min(cells) >= 0:
+                        roles = ["c0" if a == agent else "c1" if a == mate else "inv" if a == inv else "pass"
+                                 for a in order]
+                        probe = solve(region, cells, region.cell(self.pos[inv]), roles, self.search["max_plies"],
+                                      deadline)
+                        self.stats["probe_two_proved"] += probe is not None
+                        self.stats["probe_two_proved_heavy"] += probe is not None and heavy
             if result is None:
                 continue
             plies, moves = result
